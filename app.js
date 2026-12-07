@@ -542,6 +542,20 @@ function dateToNum(dateStr) {
   return (parts[0] || 0) * 100 + (parts[1] || 0);
 }
 
+// 派發日轉數字：支援「12/6」「5月19日」「2026-05-14」三種寫法
+// leadDate（留單日）用來處理跨年：例如 12/30 留單、1/2 派發 → 視為隔年
+function dispatchToNum(dispStr, leadDate) {
+  const t = String(dispStr || '').trim();
+  let m = 0, d = 0, mt;
+  if ((mt = t.match(/^\d{4}-(\d{1,2})-(\d{1,2})/))) { m = +mt[1]; d = +mt[2]; }
+  else if ((mt = t.match(/^(\d{1,2})月(\d{1,2})日?/))) { m = +mt[1]; d = +mt[2]; }
+  else if ((mt = t.match(/^(\d{1,2})\/(\d{1,2})/))) { m = +mt[1]; d = +mt[2]; }
+  if (!m) return 0;
+  const leadMonth = parseInt(String(leadDate || '').split('/')[0]) || 0;
+  const crossYear = leadMonth && (leadMonth - m >= 6);
+  return (crossYear ? 1300 : 0) + m * 100 + d;
+}
+
 // ─── 重複留單偵測 ───
 // OWNERSHIP_DAYS：客戶歸屬期（天）。期間內同一支電話再次留單，視為原業務的客戶。
 // ⚠️ 業務端登入後只拿得到自己的名單，所以這裡只偵測得到「自己」的重複留單。
@@ -634,7 +648,7 @@ function inDispatchWeek(r, mon, sun) {
 // ─── 核心排序函式 ───
 // 規則：
 // 1. 2026（當前年） > 舊年份（2025以前）
-// 2. 同為當前年：無 status（新進未派發）優先 → 再依「日期遞減」
+// 2. 同為當前年：未派發優先 → 再依「派發日遞減」→ 同日派發依「留單日遞減」
 // 3. 同為舊年份：依「日期遞減」
 // 4. 使用者手動點欄位標題時，僅在「同區塊內」覆寫排序
 function defaultSort(a, b) {
@@ -646,9 +660,14 @@ function defaultSort(a, b) {
 
   if (!aIsOld && !bIsOld) {
     // 同為當前年：派發日為空（未派發）排前面
-    const aNoDispatch = !a.dispatch;
-    const bNoDispatch = !b.dispatch;
+    const aNoDispatch = !String(a.dispatch || '').trim();
+    const bNoDispatch = !String(b.dispatch || '').trim();
     if (aNoDispatch !== bNoDispatch) return aNoDispatch ? -1 : 1;
+    // 都已派發：依派發日遞減；同一天派發再依留單日遞減
+    if (!aNoDispatch && !bNoDispatch) {
+      const da = dispatchToNum(a.dispatch, a.date), db = dispatchToNum(b.dispatch, b.date);
+      if (da !== db) return db - da;
+    }
   }
 
   // 同區塊內：依日期遞減（年份相同時只比月日）
@@ -665,9 +684,8 @@ function userSort(a, b, col, asc) {
 
   let av = a[col] || '', bv = b[col] || '';
   if (col === 'date' || col === 'dispatch') {
-    const fa = col === 'date' ? (a.date || '') : (a.dispatch || '');
-    const fb = col === 'date' ? (b.date || '') : (b.dispatch || '');
-    const da = dateToNum(fa), db = dateToNum(fb);
+    const da = col === 'date' ? dateToNum(a.date) : dispatchToNum(a.dispatch, a.date);
+    const db = col === 'date' ? dateToNum(b.date) : dispatchToNum(b.dispatch, b.date);
     return asc ? da - db : db - da;
   }
   return asc ? av.localeCompare(bv, 'zh-TW') : bv.localeCompare(av, 'zh-TW');
