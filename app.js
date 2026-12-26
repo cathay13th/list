@@ -384,7 +384,7 @@ let handoverOnly = false;
 // ⚠️ 有人到職或離職，只要改這一行就好。上方篩選器的「全部業務」不受影響，
 //    仍會列出所有歷史業務，方便查詢離職同仁留下的舊名單。
 const ACTIVE_AGENTS = ['許智華', '席育慧', '林瑀霏', '張詩敏'];
-const CURRENT_YEAR = 2026; // 當前主力年份，舊年份排最後
+const CURRENT_YEAR = 2026; // 這一年（含）之後都算主力名單，更早的才算「舊名單」排最後。跨年不用改，2027 會自動排在 2026 上面
 let records = [];
 let editingId = null;
 let sortCol = 'date';
@@ -542,18 +542,34 @@ function dateToNum(dateStr) {
   return (parts[0] || 0) * 100 + (parts[1] || 0);
 }
 
-// 派發日轉數字：支援「12/6」「5月19日」「2026-05-14」三種寫法
-// leadDate（留單日）用來處理跨年：例如 12/30 留單、1/2 派發 → 視為隔年
-function dispatchToNum(dispStr, leadDate) {
-  const t = String(dispStr || '').trim();
-  let m = 0, d = 0, mt;
-  if ((mt = t.match(/^\d{4}-(\d{1,2})-(\d{1,2})/))) { m = +mt[1]; d = +mt[2]; }
-  else if ((mt = t.match(/^(\d{1,2})月(\d{1,2})日?/))) { m = +mt[1]; d = +mt[2]; }
-  else if ((mt = t.match(/^(\d{1,2})\/(\d{1,2})/))) { m = +mt[1]; d = +mt[2]; }
-  if (!m) return 0;
-  const leadMonth = parseInt(String(leadDate || '').split('/')[0]) || 0;
-  const crossYear = leadMonth && (leadMonth - m >= 6);
-  return (crossYear ? 1300 : 0) + m * 100 + d;
+// 派發日 → Date：支援「12/6」「5月19日」「2026-05-14」三種寫法
+// 沒寫年份時以留單年份為準；派發日比留單日早超過 30 天，代表跨年了
+// （例：2026/12/30 留單、1/2 派發 → 2027/1/2）
+function dispatchDate(r) {
+  const t = String(r.dispatch || '').trim();
+  let mt;
+  if ((mt = t.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/))) return new Date(+mt[1], +mt[2] - 1, +mt[3]);
+  mt = t.match(/^(\d{1,2})月(\d{1,2})日?/) || t.match(/^(\d{1,2})\/(\d{1,2})/);
+  if (!mt) return null;
+  const y = parseInt(r.year || 0) || new Date().getFullYear();
+  const d = new Date(y, +mt[1] - 1, +mt[2]);
+  const lead = recDate(r);
+  if (lead && (lead - d) / 86400000 > 30) d.setFullYear(y + 1);
+  return d;
+}
+
+// 這筆名單要歸在哪一個年份區塊：
+// 舊名單看留單年份；主力名單看派發年份；未派發的一律算今年（會置頂）
+function groupYear(r) {
+  const y = parseInt(r.year || 0);
+  if (y < CURRENT_YEAR) return y;
+  const d = dispatchDate(r);
+  return d ? d.getFullYear() : Math.max(y, new Date().getFullYear());
+}
+
+// 留單日（含年份）轉數字，供排序
+function leadNum(r) {
+  return parseInt(r.year || 0) * 10000 + dateToNum(r.date);
 }
 
 // ─── 重複留單偵測 ───
@@ -637,20 +653,16 @@ function getWeekRange(offset) {
 }
 // 依「派發日 + 年份」判斷某筆名單是否落在指定週區間內
 function inDispatchWeek(r, mon, sun) {
-  const dispStr = r.dispatch || "";
-  const parts = dispStr.split("/");
-  if (parts.length < 2) return false;
-  const yr = parseInt(r.year || 0) || new Date().getFullYear();
-  const d = new Date(yr, parseInt(parts[0])-1, parseInt(parts[1]));
-  return d >= mon && d <= sun;
+  const d = dispatchDate(r);
+  return !!d && d >= mon && d <= sun;
 }
 
 // ─── 核心排序函式 ───
 // 規則：
-// 1. 2026（當前年） > 舊年份（2025以前）
-// 2. 同為當前年：未派發優先 → 再依「派發日遞減」→ 同日派發依「留單日遞減」
-// 3. 同為舊年份：依「日期遞減」
-// 4. 使用者手動點欄位標題時，僅在「同區塊內」覆寫排序
+// 1. 主力名單（CURRENT_YEAR 之後）> 舊名單
+// 2. 主力名單：未派發優先 → 再依「派發日（含年份）遞減」→ 同日派發依「留單日遞減」
+// 3. 舊名單：依「留單日（含年份）遞減」
+// 4. 使用者手動點欄位標題時，僅在「同年份區塊內」覆寫排序
 function defaultSort(a, b) {
   const aIsOld = parseInt(a.year || 0) < CURRENT_YEAR;
   const bIsOld = parseInt(b.year || 0) < CURRENT_YEAR;
@@ -658,36 +670,31 @@ function defaultSort(a, b) {
   // 舊年份永遠排後面
   if (aIsOld !== bIsOld) return aIsOld ? 1 : -1;
 
-  if (!aIsOld && !bIsOld) {
-    // 同為當前年：派發日為空（未派發）排前面
+  if (!aIsOld) {
+    // 未派發排前面
     const aNoDispatch = !String(a.dispatch || '').trim();
     const bNoDispatch = !String(b.dispatch || '').trim();
     if (aNoDispatch !== bNoDispatch) return aNoDispatch ? -1 : 1;
-    // 都已派發：依派發日遞減；同一天派發再依留單日遞減
-    if (!aNoDispatch && !bNoDispatch) {
-      const da = dispatchToNum(a.dispatch, a.date), db = dispatchToNum(b.dispatch, b.date);
-      if (da !== db) return db - da;
+    // 都已派發：依派發日遞減（含年份，2027/1/2 會排在 2026/12/31 前面）
+    if (!aNoDispatch) {
+      const diff = (dispatchDate(b) || 0) - (dispatchDate(a) || 0);
+      if (diff) return diff;
     }
   }
-
-  // 同區塊內：依日期遞減（年份相同時只比月日）
-  const ya = parseInt(a.year || 0), yb = parseInt(b.year || 0);
-  if (ya !== yb) return yb - ya;
-  return dateToNum(b.date) - dateToNum(a.date);
+  return leadNum(b) - leadNum(a);
 }
 
 // 使用者手動點欄位時的排序（保留年份分層）
 function userSort(a, b, col, asc) {
-  const aIsOld = parseInt(a.year || 0) < CURRENT_YEAR;
-  const bIsOld = parseInt(b.year || 0) < CURRENT_YEAR;
-  if (aIsOld !== bIsOld) return aIsOld ? 1 : -1;
+  const ga = groupYear(a), gb = groupYear(b);
+  if (ga !== gb) return gb - ga;
 
-  let av = a[col] || '', bv = b[col] || '';
   if (col === 'date' || col === 'dispatch') {
-    const da = col === 'date' ? dateToNum(a.date) : dispatchToNum(a.dispatch, a.date);
-    const db = col === 'date' ? dateToNum(b.date) : dispatchToNum(b.dispatch, b.date);
+    const da = col === 'date' ? leadNum(a) : +(dispatchDate(a) || 0);
+    const db = col === 'date' ? leadNum(b) : +(dispatchDate(b) || 0);
     return asc ? da - db : db - da;
   }
+  const av = a[col] || '', bv = b[col] || '';
   return asc ? av.localeCompare(bv, 'zh-TW') : bv.localeCompare(av, 'zh-TW');
 }
 
@@ -951,13 +958,12 @@ function renderTable() {
       sWeekReserved.textContent = thisWeekRecords.filter(r => r.status === '已預約').length;
     }
 
-    // 當日派發名單：派發日等於今天（且限定今年，避免 2025/2024 等歷年同一天被一併計入）
-    const today = new Date();
-    const todayStr = (today.getMonth()+1) + '/' + today.getDate();
-    const thisYear = today.getFullYear();
-    document.getElementById('s-today-dispatch').textContent = records.filter(r =>
-      (r.dispatch || '').trim() === todayStr && parseInt(r.year || 0) === thisYear
-    ).length;
+    // 當日派發名單：派發日等於今天（含年份比對，避免歷年同一天被一併計入）
+    const todayStr = new Date().toDateString();
+    document.getElementById('s-today-dispatch').textContent = records.filter(r => {
+      const d = dispatchDate(r);
+      return d && d.toDateString() === todayStr;
+    }).length;
 
     // 重複名單：歸屬期內重複且尚未派發
     const revisitCount = records.filter(isPendingRevisit).length;
@@ -1009,10 +1015,11 @@ function renderTable() {
       const isNewUnassigned = !isOld && !r.dispatch;
 
       // 插入年份分隔線（當年份切換時）
-      if (yr !== lastYear) {
-        const label = isOld ? `▾ ${yr} 年舊名單` : `▾ ${yr} 年`;
+      const gy = groupYear(r) || '—';
+      if (gy !== lastYear) {
+        const label = isOld ? `▾ ${gy} 年舊名單` : `▾ ${gy} 年`;
         html += `<tr class="year-divider"><td colspan="13">${label}</td></tr>`;
-        lastYear = yr;
+        lastYear = gy;
       }
 
       // 重複留單標記
